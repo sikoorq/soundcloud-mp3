@@ -1,0 +1,9 @@
+{
+  "name": "SoundCloud na MP3",
+  "image": "mcr.microsoft.com/devcontainers/python:3.13",
+  "forwardPorts": [8765],
+  "portsAttributes": {
+    "8765": { "label": "SoundCloud na MP3", "onAutoForward": "openBrowser" }
+  },
+  "postAttachCommand": "./start.sh"
+}

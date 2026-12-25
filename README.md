@@ -1,6 +1,6 @@
 # SoundCloud na MP3
 
-Prosta strona do użytku własnego: wklejasz link do utworu i zapisujesz plik MP3 z okładką, tytułem i autorem. Bez reklam. Działa tylko na Twoim komputerze.
+Prosta strona do użytku własnego: wklejasz link do utworu i zapisujesz plik MP3 z okładką, tytułem i autorem. Bez reklam. Działa na Twoim komputerze albo w prywatnym GitHub Codespaces.
 
 ## Uruchomienie
 
@@ -10,6 +10,13 @@ Potrzebny jest [Python](https://www.python.org/downloads/) 3.10 lub nowszy.
 - **macOS i Linux:** uruchom `./start.sh` w terminalu.
 
 Za pierwszym razem program pobierze potrzebne biblioteki (także ffmpeg). Potem otworzy stronę http://127.0.0.1:8765. Zostaw okno programu otwarte, dopóki z niej korzystasz.
+
+### iPad (GitHub Codespaces)
+
+1. Zaloguj się na GitHubie w Safari i otwórz https://codespaces.new/sikoorq/soundcloud-mp3
+2. Wybierz **Create codespace** i poczekaj, aż w terminalu pojawi się „Strona działa” z adresem.
+3. Otwórz ten adres. Port zostaw prywatny, wtedy stronę widzisz tylko Ty.
+4. Po skończeniu zatrzymaj codespace na https://github.com/codespaces, żeby nie zużywać darmowego limitu.
 
 ## Ograniczenia
 

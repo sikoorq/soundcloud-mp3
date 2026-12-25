@@ -1,5 +1,6 @@
-"""Lokalny konwerter SoundCloud -> MP3. Działa tylko na tym komputerze."""
+"""Konwerter SoundCloud -> MP3 na własny użytek (komputer albo GitHub Codespaces)."""
 import json
+import os
 import re
 import shutil
 import sys
@@ -27,6 +28,13 @@ NOT_TRACKS = {"sets", "tracks", "albums", "likes", "reposts", "popular-tracks",
 
 jobs = {}
 jobs_lock = threading.Lock()
+
+
+def codespace_host(port):
+    """Adres strony w GitHub Codespaces albo None na zwykłym komputerze."""
+    name = os.environ.get("CODESPACE_NAME")
+    domain = os.environ.get("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN", "app.github.dev")
+    return f"{name}-{port}.{domain}" if name else None
 
 
 class UserError(Exception):
@@ -186,9 +194,13 @@ class Handler(BaseHTTPRequestHandler):
         # Chroni przed wywołaniami z innych stron otwartych w przeglądarce.
         port = self.server.server_port
         hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        origins = {"http://" + h for h in hosts}
+        public = codespace_host(port)
+        if public:
+            hosts.add(public)
+            origins |= {"https://" + h for h in hosts}
         origin = self.headers.get("Origin")
-        return (self.headers.get("Host") in hosts
-                and (origin is None or origin in {"http://" + h for h in hosts}))
+        return self.headers.get("Host") in hosts and (origin is None or origin in origins)
 
     def reply(self, code, body, kind="application/json"):
         if not isinstance(body, bytes):
@@ -248,13 +260,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    address = f"http://{HOST}:{PORT}"
+    public = codespace_host(PORT)
+    address = f"https://{public}" if public else f"http://{HOST}:{PORT}"
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError:
         sys.exit(f"Port {PORT} jest zajęty. Program może już działać: {address}")
     print(f"Strona działa: {address}\nZostaw to okno otwarte. Ctrl+C kończy program.")
-    webbrowser.open(address)
+    if not public:
+        webbrowser.open(address)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

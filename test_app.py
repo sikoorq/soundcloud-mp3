@@ -69,6 +69,19 @@ class Server(unittest.TestCase):
         for headers in ({"Host": "evil.com"}, {"Origin": "https://evil.com"}):
             self.assertEqual(self.call("POST", "/api/convert", {"url": "x"}, headers)[0].status, 403)
 
+    def test_codespaces(self):
+        port = self.server.server_port
+        public = f"moj-kod-{port}.app.github.dev"
+        env = {"CODESPACE_NAME": "moj-kod",
+               "GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN": "app.github.dev"}
+        for host in (public, f"localhost:{port}"):
+            headers = {"Host": host, "Origin": "https://" + public}
+            self.assertEqual(self.call("POST", "/api/info", {}, headers)[0].status, 403)
+            with mock.patch.dict(app.os.environ, env):
+                self.assertEqual(self.call("POST", "/api/info", {}, headers)[0].status, 400)
+                headers["Origin"] = "https://inny-8765.app.github.dev"
+                self.assertEqual(self.call("POST", "/api/info", {}, headers)[0].status, 403)
+
     def test_bad_requests(self):
         for body in ([], {}, "x"):
             self.assertEqual(self.call("POST", "/api/info", body)[0].status, 400)
