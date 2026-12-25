@@ -1,0 +1,114 @@
+import functools
+import http.client
+import json
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import app
+
+
+class Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def serve(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class Links(unittest.TestCase):
+    def test_good(self):
+        want = "https://soundcloud.com/autor/utwor"
+        for url in (want, "soundcloud.com/autor/utwor?in=x/sets/y", "http://m.soundcloud.com/autor/utwor/"):
+            self.assertEqual(app.clean_url(url), want)
+        self.assertEqual(app.clean_url(want + "/s-abc"), want + "/s-abc")
+
+    def test_bad(self):
+        for url in ("", None, "https://example.com/a/b", "https://soundcloud.com.evil.com/a/b",
+                    "https://soundcloud.com@evil.com/a/b", "file:///etc/passwd", "http://[x",
+                    "https://soundcloud.com/autor", "https://soundcloud.com/autor/sets/lista",
+                    "https://soundcloud.com/autor/likes"):
+            with self.subTest(url), self.assertRaises(app.UserError):
+                app.clean_url(url)
+
+    def test_short(self):
+        with mock.patch.object(app, "expand_short_link", return_value="https://soundcloud.com/a/b?x=1"):
+            self.assertEqual(app.clean_url("https://on.soundcloud.com/abc"), "https://soundcloud.com/a/b")
+        with mock.patch.object(app, "expand_short_link", return_value="https://evil.com/a/b"):
+            with self.assertRaises(app.UserError):
+                app.clean_url("https://on.soundcloud.com/abc")
+
+    def test_preview(self):
+        with self.assertRaises(app.UserError):
+            app.check_full({"format_id": "http_mp3_preview"})
+
+
+class Server(unittest.TestCase):
+    def setUp(self):
+        self.server = serve(app.Handler)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def call(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+        c.request(method, path, json.dumps(body) if body is not None else None, headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data
+
+    def test_foreign_site_blocked(self):
+        for headers in ({"Host": "evil.com"}, {"Origin": "https://evil.com"}):
+            self.assertEqual(self.call("POST", "/api/convert", {"url": "x"}, headers)[0].status, 403)
+
+    def test_bad_requests(self):
+        for body in ([], {}, "x"):
+            self.assertEqual(self.call("POST", "/api/info", body)[0].status, 400)
+
+    def test_conversion(self):
+        """Prawdziwe yt-dlp i ffmpeg, ale plik źródłowy z lokalnego serwera."""
+        with tempfile.TemporaryDirectory() as d:
+            ffmpeg = app.imageio_ffmpeg.get_ffmpeg_exe()
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=duration=3",
+                            str(Path(d, "tone.wav"))], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=red:s=200x200",
+                            "-frames:v", "1", str(Path(d, "cover.jpg"))], check=True)
+            files = serve(functools.partial(Quiet, directory=d))
+            self.addCleanup(files.server_close)
+            self.addCleanup(files.shutdown)
+            root = f"http://127.0.0.1:{files.server_port}/"
+            info = {"id": "1", "title": "Żółć / test", "uploader": "Autor", "ext": "wav",
+                    "url": root + "tone.wav", "thumbnail": root + "cover.jpg",
+                    "extractor": "soundcloud", "extractor_key": "Soundcloud"}
+
+            def fake(ydl, url, download=True):
+                return ydl.process_ie_result(dict(info), download=download)
+
+            with mock.patch.object(app.yt_dlp.YoutubeDL, "extract_info", fake):
+                _, data = self.call("POST", "/api/convert", {"url": "https://soundcloud.com/a/b"})
+                job_id = json.loads(data)["id"]
+                for _ in range(150):
+                    job = json.loads(self.call("GET", "/api/job/" + job_id)[1])
+                    if job["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.2)
+            self.assertEqual(job["status"], "done", job)
+            r, mp3 = self.call("GET", "/api/file/" + job_id)
+            self.assertEqual(r.getheader("Content-Type"), "audio/mpeg")
+            self.assertIn("%C5%BB%C3%B3%C5%82%C4%87%20_%20test.mp3", r.getheader("Content-Disposition"))
+            Path(d, "out.mp3").write_bytes(mp3)
+            probe = subprocess.run([ffmpeg, "-i", str(Path(d, "out.mp3"))], capture_output=True).stderr.decode()
+            for text in ("Audio: mp3", "attached pic", "Żółć / test", "Autor", "00:00:03"):
+                self.assertIn(text, probe)
+
+
+if __name__ == "__main__":
+    unittest.main()
