@@ -1,6 +1,6 @@
 # SoundCloud na MP3
 
-Prosta strona do użytku własnego: wklejasz link do utworu i zapisujesz plik MP3 z okładką, tytułem i autorem. Bez reklam. Działa na Twoim komputerze albo w prywatnym GitHub Codespaces.
+Prosta strona do użytku własnego: wklejasz link do utworu albo playlisty i zapisujesz MP3 z okładką, tytułem i autorem. Playlista zapisuje się jako jeden plik ZIP. Bez reklam. Działa na Twoim komputerze albo w prywatnym GitHub Codespaces.
 
 ## Uruchomienie
 
@@ -20,7 +20,8 @@ Za pierwszym razem program pobierze potrzebne biblioteki (także ffmpeg). Potem 
 
 ## Ograniczenia
 
-- Obsługuje pojedyncze utwory, nie playlisty ani profile.
+- Obsługuje utwory, playlisty i albumy, nie całe profile.
+- Utwory z playlisty, których nie da się pobrać, są pomijane i wypisane na końcu. Przycisk „Zatrzymaj” kończy wcześniej i zostawia to, co już pobrano.
 - Nie pobierze utworów z DRM ani pełnych wersji utworów, dla których SoundCloud udostępnia tylko zapowiedź (Go+).
 - MP3 nie będzie lepszej jakości niż dźwięk udostępniany przez SoundCloud.
 - Gdy pobieranie przestanie działać po zmianach w SoundCloudzie, uruchom program ponownie. Przy starcie aktualizuje on yt-dlp.

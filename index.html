@@ -26,6 +26,8 @@ h2{font-size:1.15rem;line-height:1.3;margin:0;overflow-wrap:anywhere}
 #meta,#status{color:var(--soft);margin:4px 0 12px}
 progress{width:100%;height:8px;accent-color:var(--go);display:block}
 #status{margin:8px 0 0}.save{display:inline-block}
+#stop{margin-top:12px;padding:8px 14px;color:var(--ink);background:none;border:1px solid var(--soft)}
+#skipped{margin-top:12px;overflow-wrap:anywhere}#skipped ul{margin:8px 0 0;padding-left:20px}
 @media(max-width:480px){.row{flex-direction:column}#cover{width:72px;height:72px}}
 </style>
 </head>
@@ -33,8 +35,8 @@ progress{width:100%;height:8px;accent-color:var(--go);display:block}
 <main>
 <h1>SoundCloud na MP3</h1>
 <form id="form">
-<label for="url">Link do utworu</label>
-<div class="row"><input id="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://soundcloud.com/autor/utwor" required autofocus><button id="go">Zrób MP3</button></div>
+<label for="url">Link do utworu lub playlisty</label>
+<div class="row"><input id="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://soundcloud.com/autor/utwor" required autofocus><button id="go">Pobierz</button></div>
 </form>
 <p id="error" role="alert" hidden></p>
 <section id="track" hidden>
@@ -42,7 +44,9 @@ progress{width:100%;height:8px;accent-color:var(--go);display:block}
 <div id="details"><h2 id="title"></h2><p id="meta"></p>
 <progress id="bar" max="100" aria-label="Postęp"></progress>
 <a id="save" class="save" hidden>Zapisz MP3</a>
-<p id="status" role="status"></p></div>
+<p id="status" role="status"></p>
+<button id="stop" type="button" title="Zapisze utwory pobrane do tej pory" hidden>Zatrzymaj</button>
+<details id="skipped" hidden><summary id="skippedTitle"></summary><ul id="skippedList"></ul></details></div>
 </section>
 </main>
 <script>
@@ -59,39 +63,91 @@ async function api(path, url) {
   return data;
 }
 $("cover").onerror = () => $("cover").hidden = true;
+const store = {
+  get() { try { return JSON.parse(localStorage.getItem("job")); } catch { return null; } },
+  set(v) { try { v ? localStorage.setItem("job", JSON.stringify(v)) : localStorage.removeItem("job"); } catch {} }
+};
+let current;
+function tracks(n) {
+  if (n === 1) return "1 utwór";
+  return n + (n % 10 > 1 && n % 10 < 5 && !(n % 100 > 11 && n % 100 < 15) ? " utwory" : " utworów");
+}
+function busy(on) { $("go").disabled = on; $("go").textContent = on ? "Pracuję…" : "Pobierz"; }
+function fail(err) { $("track").hidden = true; $("error").textContent = err.message; $("error").hidden = false; }
+function show(t) {
+  $("title").textContent = t.title;
+  const s = t.duration, h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  const time = s ? (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s % 60).padStart(2, "0") : "";
+  $("meta").textContent = [t.artist, t.count ? tracks(t.count) : "", time].filter(Boolean).join(", ");
+  $("cover").hidden = !t.cover;
+  if (t.cover) $("cover").src = t.cover;
+  $("error").hidden = $("save").hidden = $("skipped").hidden = true;
+  $("stop").hidden = !t.count; $("stop").disabled = false; $("stop").textContent = "Zatrzymaj";
+  $("bar").hidden = false; $("bar").value = 0;
+  $("status").textContent = "Pobieranie"; $("track").hidden = false;
+}
+async function follow(id) {
+  current = id;
+  for (let misses = 0;;) {
+    let j;
+    try { j = await api("/api/job/" + id); misses = 0; }
+    catch (err) {
+      // iPad usypia karty w tle, więc pojedyncze zerwanie połączenia nic nie znaczy.
+      if (err.message === "Nie znaleziono." || ++misses > 8) throw err;
+      await wait(1500); continue;
+    }
+    if (j.status === "error") throw Error(j.error);
+    if (j.status === "done") {
+      $("bar").hidden = $("stop").hidden = true;
+      $("save").href = "/api/file/" + id; $("save").hidden = false;
+      $("save").textContent = j.kind === "zip" ? "Zapisz ZIP" : "Zapisz MP3";
+      const size = (j.size / 1e6).toFixed(1).replace(".", ",") + " MB";
+      $("status").textContent = "Gotowe, " + (j.kind === "zip" ? j.saved + " z " + tracks(j.total).replace("utwory", "utworów").replace("1 utwór", "1") + ", " : "") + size;
+      if (j.skipped.length) {
+        $("skipped").hidden = false;
+        $("skippedTitle").textContent = "Pominięte: " + j.skipped.length;
+        $("skippedList").replaceChildren(...j.skipped.map(s => {
+          const li = document.createElement("li"); li.textContent = s.name + ". " + s.error; return li; }));
+      }
+      return;
+    }
+    const step = j.status === "converting" ? "zamiana na MP3" : "pobieranie, " + j.progress + "%";
+    if (j.total) {
+      $("bar").value = 100 * (((j.current || 1) - 1) + j.progress / 100) / j.total;
+      $("status").textContent = "Utwór " + (j.current || 1) + " z " + j.total + ": " + step;
+    } else {
+      if (j.status === "converting") $("bar").removeAttribute("value"); else $("bar").value = j.progress;
+      $("status").textContent = step[0].toUpperCase() + step.slice(1);
+    }
+    await wait(500);
+  }
+}
+$("stop").onclick = async () => {
+  $("stop").disabled = true; $("stop").textContent = "Zatrzymuję…";
+  try { await api("/api/stop/" + current, ""); }
+  catch { $("stop").disabled = false; $("stop").textContent = "Zatrzymaj"; }
+};
 $("form").onsubmit = async e => {
   e.preventDefault();
   const url = $("url").value;
-  $("error").hidden = $("track").hidden = $("save").hidden = true;
-  $("go").disabled = true; $("go").textContent = "Pracuję…";
+  $("error").hidden = $("track").hidden = true;
+  store.set(null); busy(true);
   try {
-    const t = await api("/api/info", url);
-    $("title").textContent = t.title;
-    const time = t.duration ? Math.floor(t.duration / 60) + ":" + String(t.duration % 60).padStart(2, "0") : "";
-    $("meta").textContent = [t.artist, time].filter(Boolean).join(", ");
-    $("cover").hidden = !t.cover;
-    if (t.cover) $("cover").src = t.cover;
-    $("bar").hidden = false; $("bar").value = 0;
-    $("status").textContent = "Pobieranie"; $("track").hidden = false;
+    const info = await api("/api/info", url);
+    show(info);
     const {id} = await api("/api/convert", url);
-    for (;;) {
-      const j = await api("/api/job/" + id);
-      if (j.status === "error") throw Error(j.error);
-      if (j.status === "done") {
-        $("bar").hidden = true;
-        $("save").href = "/api/file/" + id; $("save").hidden = false;
-        $("status").textContent = "Gotowe, " + (j.size / 1e6).toFixed(1).replace(".", ",") + " MB";
-        break;
-      }
-      if (j.status === "converting") { $("bar").removeAttribute("value"); $("status").textContent = "Zamiana na MP3"; }
-      else { $("bar").value = j.progress; $("status").textContent = "Pobieranie, " + j.progress + "%"; }
-      await wait(500);
-    }
-  } catch (err) {
-    $("track").hidden = true;
-    $("error").textContent = err.message; $("error").hidden = false;
-  } finally { $("go").disabled = false; $("go").textContent = "Zrób MP3"; }
+    store.set({id, info});
+    await follow(id);
+  } catch (err) { fail(err); } finally { busy(false); }
 };
+(async () => {
+  const old = store.get();
+  if (!old) return;
+  busy(true);
+  try { await api("/api/job/" + old.id); show(old.info); await follow(old.id); }
+  catch (err) { store.set(null); if (err.message !== "Nie znaleziono.") fail(err); }
+  finally { busy(false); }
+})();
 </script>
 </body>
 </html>

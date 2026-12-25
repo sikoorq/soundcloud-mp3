@@ -1,11 +1,13 @@
 import functools
 import http.client
+import io
 import json
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -30,11 +32,15 @@ class Links(unittest.TestCase):
         for url in (want, "soundcloud.com/autor/utwor?in=x/sets/y", "http://m.soundcloud.com/autor/utwor/"):
             self.assertEqual(app.clean_url(url), want)
         self.assertEqual(app.clean_url(want + "/s-abc"), want + "/s-abc")
+        playlist = "https://soundcloud.com/autor/sets/lista"
+        for url in (playlist, playlist + "/s-abc"):
+            self.assertEqual(app.clean_url(url + "?si=1"), url)
 
     def test_bad(self):
         for url in ("", None, "https://example.com/a/b", "https://soundcloud.com.evil.com/a/b",
                     "https://soundcloud.com@evil.com/a/b", "file:///etc/passwd", "http://[x",
-                    "https://soundcloud.com/autor", "https://soundcloud.com/autor/sets/lista",
+                    "https://soundcloud.com/autor", "https://soundcloud.com/autor/sets",
+                    "https://soundcloud.com/autor/sets/lista/cos",
                     "https://soundcloud.com/autor/likes"):
             with self.subTest(url), self.assertRaises(app.UserError):
                 app.clean_url(url)
@@ -85,6 +91,45 @@ class Server(unittest.TestCase):
     def test_bad_requests(self):
         for body in ([], {}, "x"):
             self.assertEqual(self.call("POST", "/api/info", body)[0].status, 400)
+
+    def playlist_job(self, fetch):
+        entries = [{"url": f"https://soundcloud.com/a/{n}"} for n in "123"]
+        with mock.patch.object(app, "read_playlist", return_value={"title": "Lista", "entries": entries}), \
+                mock.patch.object(app, "fetch_track", fetch), mock.patch("builtins.print"):
+            job_id = "a" * 32
+            job = app.jobs[job_id] = {"status": "downloading", "progress": 0, "skipped": []}
+            self.addCleanup(app.shutil.rmtree, app.WORK / job_id, True)
+            app.run_job(job_id, "https://soundcloud.com/a/sets/b")
+        return job_id, job
+
+    def test_playlist_skips_broken(self):
+        def fetch(url, folder, job, extra):
+            folder.mkdir()
+            if url.endswith("2"):
+                raise app.UserError("Zapowiedź")
+            (folder / "audio.mp3").write_bytes(b"mp3")
+            return "Ten sam tytuł"
+        job_id, job = self.playlist_job(fetch)
+        self.assertEqual((job["status"], job["saved"], len(job["skipped"])), ("done", 2, 1), job)
+        r, data = self.call("GET", "/api/file/" + job_id)
+        self.assertEqual(r.getheader("Content-Type"), "application/zip")
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(z.namelist(), ["01 - Ten sam tytuł.mp3", "03 - Ten sam tytuł.mp3"])
+
+    def test_playlist_stop(self):
+        def fetch(url, folder, job, extra):
+            folder.mkdir()
+            (folder / "audio.mp3").write_bytes(b"mp3")
+            self.assertEqual(self.call("POST", "/api/stop/" + "a" * 32, {"url": ""})[0].status, 200)
+            return "Utwór"
+        _, job = self.playlist_job(fetch)
+        self.assertEqual((job["status"], job["saved"]), ("done", 1), job)
+
+    def test_playlist_all_broken(self):
+        def fetch(url, folder, job, extra):
+            raise app.UserError("Zapowiedź")
+        _, job = self.playlist_job(fetch)
+        self.assertEqual((job["status"], job["error"]), ("error", "Zapowiedź"))
 
     def test_conversion(self):
         """Prawdziwe yt-dlp i ffmpeg, ale plik źródłowy z lokalnego serwera."""

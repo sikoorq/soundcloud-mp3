@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 import uuid
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -41,6 +42,10 @@ class UserError(Exception):
     """Błąd, którego treść pokazujemy użytkownikowi."""
 
 
+class Stopped(Exception):
+    """Użytkownik zatrzymał pobieranie playlisty."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -59,7 +64,7 @@ def expand_short_link(url):
 
 
 def clean_url(raw):
-    """Sprawdza link i zwraca czysty adres pojedynczego utworu."""
+    """Sprawdza link i zwraca czysty adres utworu lub playlisty."""
     raw = raw.strip() if isinstance(raw, str) else ""
     if not raw:
         raise UserError("Wklej link do utworu.")
@@ -79,10 +84,11 @@ def clean_url(raw):
     if parts.scheme not in ("http", "https") or host not in TRACK_HOSTS:
         raise UserError("To nie jest link z soundcloud.com.")
     path = [p for p in parts.path.split("/") if p]
-    # autor/utwór albo autor/utwór/s-token (link prywatny)
-    if (len(path) not in (2, 3) or path[1] in NOT_TRACKS
-            or (len(path) == 3 and not path[2].startswith("s-"))):
-        raise UserError("Podaj link do pojedynczego utworu, nie do profilu ani playlisty.")
+    # autor/utwór albo autor/sets/playlista, z opcjonalnym s-tokenem (link prywatny)
+    size = 3 if len(path) > 2 and path[1] == "sets" else 2
+    if (len(path) not in (size, size + 1) or (size == 2 and path[1] in NOT_TRACKS)
+            or (len(path) > size and not path[size].startswith("s-"))):
+        raise UserError("Podaj link do utworu albo playlisty, nie do profilu.")
     return "https://soundcloud.com/" + "/".join(path)
 
 
@@ -92,7 +98,7 @@ def base_options():
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
-        "allowed_extractors": ["soundcloud"],
+        "allowed_extractors": ["soundcloud", "soundcloud:set"],
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
         "socket_timeout": 20,
         "format": "bestaudio/best",
@@ -119,27 +125,49 @@ def check_full(info):
         raise UserError("SoundCloud udostępnia tylko 30-sekundową zapowiedź tego utworu (Go+).")
 
 
-def track_info(url):
-    with yt_dlp.YoutubeDL(base_options()) as ydl:
+def is_playlist(url):
+    return "/sets/" in url
+
+
+def read_playlist(url):
+    """Zwraca dane playlisty i listę utworów, bez pobierania."""
+    with yt_dlp.YoutubeDL(base_options() | {"extract_flat": True}) as ydl:
         info = ydl.extract_info(url, download=False)
-    check_full(info)
+    info["entries"] = [e for e in info.get("entries") or [] if e]
+    if not info["entries"]:
+        raise UserError("Ta playlista jest pusta albo prywatna.")
+    return info
+
+
+def link_info(url):
+    """Dane utworu lub playlisty pokazywane na stronie."""
+    playlist = is_playlist(url)
+    if playlist:
+        info = read_playlist(url)
+    else:
+        with yt_dlp.YoutubeDL(base_options()) as ydl:
+            info = ydl.extract_info(url, download=False)
+        check_full(info)
+    covers = info.get("thumbnails") or [{}]
     return {
         "title": info.get("title") or "Bez tytułu",
         "artist": info.get("uploader") or "",
         "duration": int(info.get("duration") or 0),
-        "cover": info.get("thumbnail") or "",
+        "cover": info.get("thumbnail") or covers[-1].get("url") or "",
+        "count": len(info["entries"]) if playlist else 0,
     }
 
 
 def safe_name(name):
     name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", name).strip(" .")
-    return (name[:150] or "utwor") + ".mp3"
+    return name[:150] or "utwor"
 
 
-def run_job(job_id, url):
-    job, folder = jobs[job_id], WORK / job_id
-
+def fetch_track(url, folder, job, extra=None):
+    """Pobiera utwór do folder/audio.mp3 i zwraca jego nazwę."""
     def on_progress(d):
+        if job.get("stop"):
+            raise Stopped
         total = d.get("total_bytes") or d.get("total_bytes_estimate")
         if d["status"] == "downloading" and total:
             job["progress"] = min(99, int(100 * d.get("downloaded_bytes", 0) / total))
@@ -156,32 +184,80 @@ def run_job(job_id, url):
             {"key": "EmbedThumbnail"},
         ],
     }
+    folder.mkdir()
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=False)
+        check_full(info)
+        for key, value in (extra or {}).items():
+            info[key] = info.get(key) or value
+        ydl.process_ie_result(info, download=True)
+    if not (folder / "audio.mp3").is_file():
+        raise UserError("Konwersja nie utworzyła pliku MP3.")
+    return safe_name(" - ".join(filter(None, [info.get("uploader"), info.get("title")])))
+
+
+def fetch_playlist(url, folder, job):
+    """Pobiera utwory po kolei do jednego pliku ZIP. Nieudane pomija."""
+    info = read_playlist(url)
+    entries = info["entries"]
+    width = max(2, len(str(len(entries))))
+    job["total"] = len(entries)
+    folder.mkdir()
+    partial, saved, last_error = folder / "partial.zip", 0, ""
+    # MP3 są już skompresowane, więc ZIP tylko je łączy.
+    with zipfile.ZipFile(partial, "w", zipfile.ZIP_STORED) as archive:
+        for number, entry in enumerate(entries, 1):
+            if job.get("stop"):
+                break
+            job.update(status="downloading", progress=0, current=number)
+            track = folder / str(number)
+            try:
+                name = fetch_track(entry["url"], track, job,
+                                   {"album": info.get("title"), "track_number": number})
+                archive.write(track / "audio.mp3", f"{number:0{width}} - {name}.mp3")
+                saved += 1
+                print(f"[{number}/{len(entries)}] {name}", flush=True)
+            except Stopped:
+                break
+            except Exception as e:
+                last_error = str(e) if isinstance(e, UserError) else explain(e)
+                label = entry.get("title") or urlsplit(entry["url"]).path.strip("/")
+                job["skipped"] = job["skipped"] + [{"name": f"{number}. {label}", "error": last_error}]
+                print(f"[{number}/{len(entries)}] pominięto: {label}", flush=True)
+            finally:
+                shutil.rmtree(track, ignore_errors=True)
+    if not saved:
+        raise UserError(last_error or "Zatrzymano, zanim zapisał się pierwszy utwór.")
+    partial.rename(folder / "audio.zip")
+    job["saved"] = saved
+    return safe_name(info.get("title") or "playlista")
+
+
+def run_job(job_id, url):
+    job, folder = jobs[job_id], WORK / job_id
     try:
-        folder.mkdir()
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
-            check_full(info)
-            ydl.process_ie_result(info, download=True)
-        file = folder / "audio.mp3"
-        if not file.is_file():
-            raise UserError("Konwersja nie utworzyła pliku MP3.")
-        name = " - ".join(filter(None, [info.get("uploader"), info.get("title")]))
-        job.update(status="done", name=safe_name(name), size=file.stat().st_size)
+        if is_playlist(url):
+            name, kind = fetch_playlist(url, folder, job), "zip"
+        else:
+            name, kind = fetch_track(url, folder, job), "mp3"
+        size = (folder / f"audio.{kind}").stat().st_size
+        job.update(status="done", name=f"{name}.{kind}", kind=kind, size=size)
     except UserError as e:
         job.update(status="error", error=str(e))
     except Exception as e:
         job.update(status="error", error=explain(e))
+    job["finished"] = time.time()
 
 
 def start_job(url):
     now = time.time()
     with jobs_lock:
         for old in [k for k, j in jobs.items()
-                    if now - j["created"] > JOB_TTL and j["status"] in ("done", "error")]:
+                    if now - j.get("finished", now) > JOB_TTL]:
             del jobs[old]
             shutil.rmtree(WORK / old, ignore_errors=True)
         job_id = uuid.uuid4().hex
-        jobs[job_id] = {"status": "downloading", "progress": 0, "created": now}
+        jobs[job_id] = {"status": "downloading", "progress": 0, "skipped": []}
     threading.Thread(target=run_job, args=(job_id, url), daemon=True).start()
     return job_id
 
@@ -223,15 +299,16 @@ class Handler(BaseHTTPRequestHandler):
         if not job:
             return self.reply(404, {"error": "Nie znaleziono."})
         if match[1] == "job":
-            return self.reply(200, job)
-        file = WORK / match[2] / "audio.mp3"
+            return self.reply(200, dict(job))
+        kind = job.get("kind")
+        file = WORK / match[2] / f"audio.{kind}"
         if job["status"] != "done" or not file.is_file():
             return self.reply(404, {"error": "Plik nie jest gotowy."})
         self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Type", "audio/mpeg" if kind == "mp3" else "application/zip")
         self.send_header("Content-Length", str(file.stat().st_size))
         self.send_header("Content-Disposition",
-                         "attachment; filename=\"utwor.mp3\"; filename*=UTF-8''"
+                         f"attachment; filename=\"soundcloud.{kind}\"; filename*=UTF-8''"
                          + quote(job["name"], safe=""))
         self.end_headers()
         with file.open("rb") as f:
@@ -247,9 +324,13 @@ class Handler(BaseHTTPRequestHandler):
             raw = json.loads(self.rfile.read(size))["url"]
         except (ValueError, KeyError, TypeError):
             return self.reply(400, {"error": "Niepoprawne żądanie."})
+        stop = re.fullmatch(r"/api/stop/([0-9a-f]{32})", self.path)
+        if stop and stop[1] in jobs:
+            jobs[stop[1]]["stop"] = True
+            return self.reply(200, {})
         try:
             if self.path == "/api/info":
-                return self.reply(200, track_info(clean_url(raw)))
+                return self.reply(200, link_info(clean_url(raw)))
             if self.path == "/api/convert":
                 return self.reply(200, {"id": start_job(clean_url(raw))})
         except UserError as e:
