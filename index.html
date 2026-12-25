@@ -26,7 +26,8 @@ h2{font-size:1.15rem;line-height:1.3;margin:0;overflow-wrap:anywhere}
 #meta,#status{color:var(--soft);margin:4px 0 12px}
 progress{width:100%;height:8px;accent-color:var(--go);display:block}
 #status{margin:8px 0 0}.save{display:inline-block}
-#stop{margin-top:12px;padding:8px 14px;color:var(--ink);background:none;border:1px solid var(--soft)}
+#stop,#change{color:var(--ink);background:none;border:1px solid var(--soft)}
+#stop{margin-top:12px;padding:8px 14px}#save{margin:0 6px 8px 0}#coverNote{margin:4px 0 0;overflow-wrap:anywhere}
 #skipped{margin-top:12px;overflow-wrap:anywhere}#skipped ul{margin:8px 0 0;padding-left:20px}
 @media(max-width:480px){.row{flex-direction:column}#cover{width:72px;height:72px}}
 </style>
@@ -44,6 +45,9 @@ progress{width:100%;height:8px;accent-color:var(--go);display:block}
 <div id="details"><h2 id="title"></h2><p id="meta"></p>
 <progress id="bar" max="100" aria-label="Postęp"></progress>
 <a id="save" class="save" hidden>Zapisz MP3</a>
+<button id="change" type="button" hidden>Zmień okładkę</button>
+<input id="photo" type="file" accept="image/*" aria-label="Zdjęcie na okładkę" hidden>
+<p id="coverNote" role="status" hidden></p>
 <p id="status" role="status"></p>
 <button id="stop" type="button" title="Zapisze utwory pobrane do tej pory" hidden>Zatrzymaj</button>
 <details id="skipped" hidden><summary id="skippedTitle"></summary><ul id="skippedList"></ul></details></div>
@@ -56,7 +60,8 @@ async function api(path, url) {
   let res;
   try {
     res = await fetch(path, url === undefined ? {} : {method: "POST",
-      headers: {"Content-Type": "application/json"}, body: JSON.stringify({url})});
+      headers: {"Content-Type": url instanceof Blob ? "image/jpeg" : "application/json"},
+      body: url instanceof Blob ? url : JSON.stringify({url})});
   } catch { throw Error("Program nie odpowiada. Sprawdź, czy jego okno jest nadal otwarte."); }
   const data = await res.json();
   if (!res.ok) throw Error(data.error);
@@ -81,7 +86,7 @@ function show(t) {
   $("meta").textContent = [t.artist, t.count ? tracks(t.count) : "", time].filter(Boolean).join(", ");
   $("cover").hidden = !t.cover;
   if (t.cover) $("cover").src = t.cover;
-  $("error").hidden = $("save").hidden = $("skipped").hidden = true;
+  $("error").hidden = $("save").hidden = $("skipped").hidden = $("change").hidden = $("coverNote").hidden = true;
   $("stop").hidden = !t.count; $("stop").disabled = false; $("stop").textContent = "Zatrzymaj";
   $("bar").hidden = false; $("bar").value = 0;
   $("status").textContent = "Pobieranie"; $("track").hidden = false;
@@ -99,7 +104,7 @@ async function follow(id) {
     if (j.status === "error") throw Error(j.error);
     if (j.status === "done") {
       $("bar").hidden = $("stop").hidden = true;
-      $("save").href = "/api/file/" + id; $("save").hidden = false;
+      $("save").href = "/api/file/" + id; $("save").hidden = $("change").hidden = false;
       $("save").textContent = j.kind === "zip" ? "Zapisz ZIP" : "Zapisz MP3";
       const size = (j.size / 1e6).toFixed(1).replace(".", ",") + " MB";
       $("status").textContent = "Gotowe, " + (j.kind === "zip" ? j.saved + " z " + tracks(j.total).replace("utwory", "utworów").replace("1 utwór", "1") + ", " : "") + size;
@@ -110,6 +115,13 @@ async function follow(id) {
           const li = document.createElement("li"); li.textContent = s.name + ". " + s.error; return li; }));
       }
       return;
+    }
+    if (j.status === "cover") {
+      $("stop").hidden = $("save").hidden = $("change").hidden = true;
+      $("bar").hidden = false;
+      if (j.kind === "zip") $("bar").value = j.progress; else $("bar").removeAttribute("value");
+      $("status").textContent = "Zmiana okładki";
+      await wait(300); continue;
     }
     const step = j.status === "converting" ? "zamiana na MP3" : "pobieranie, " + j.progress + "%";
     if (j.total) {
@@ -122,6 +134,41 @@ async function follow(id) {
     await wait(500);
   }
 }
+function square(img, max) {
+  const side = Math.min(img.naturalWidth, img.naturalHeight), size = Math.min(side, max);
+  const c = document.createElement("canvas"); c.width = c.height = size;
+  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, size, size);
+  g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
+  return c;
+}
+async function loadPhoto(file) {
+  const src = URL.createObjectURL(file), img = new Image();
+  try { img.src = src; await img.decode(); if (!img.naturalWidth) throw 0; return img; }
+  catch { throw Error("Nie udało się otworzyć tego zdjęcia. Wybierz inne."); }
+  finally { URL.revokeObjectURL(src); }
+}
+function note(text) { $("coverNote").textContent = text; $("coverNote").hidden = !text; }
+$("change").onclick = () => { $("photo").value = ""; $("photo").click(); };
+$("photo").onchange = async () => {
+  const file = $("photo").files[0], id = current;
+  if (!file) return;
+  busy(true); note(""); $("change").disabled = true;
+  try {
+    const img = await loadPhoto(file);
+    const jpg = await new Promise(r => square(img, 1000).toBlob(r, "image/jpeg", .9));
+    if (!jpg) throw Error("Nie udało się przygotować tego zdjęcia. Wybierz inne.");
+    await api("/api/cover/" + id, jpg);
+    await follow(id);
+    const j = await api("/api/job/" + id);
+    if (j.cover_error) throw Error(j.cover_error);
+    const thumb = square(img, 300).toDataURL("image/jpeg", .85);
+    $("cover").src = thumb; $("cover").hidden = false;
+    const old = store.get();
+    if (old && old.id === id) { old.info.cover = thumb; store.set(old); }
+    note("Okładka zmieniona. Zapisz plik, żeby mieć nową wersję.");
+  } catch (err) { note(err.message); }
+  finally { busy(false); $("change").disabled = false; }
+};
 $("stop").onclick = async () => {
   $("stop").disabled = true; $("stop").textContent = "Zatrzymuję…";
   try { await api("/api/stop/" + current, ""); }

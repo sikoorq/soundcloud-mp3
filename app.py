@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +24,7 @@ HOST, PORT = "127.0.0.1", 8765
 INDEX = Path(__file__).with_name("index.html")
 WORK = Path(tempfile.mkdtemp(prefix="soundcloud-mp3-"))
 JOB_TTL = 3600
+MAX_COVER = 10_000_000
 TRACK_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}
 NOT_TRACKS = {"sets", "tracks", "albums", "likes", "reposts", "popular-tracks",
               "followers", "following", "comments", "spotlight"}
@@ -249,6 +251,63 @@ def run_job(job_id, url):
     job["finished"] = time.time()
 
 
+def set_cover(mp3, cover, target):
+    """Zapisuje kopię MP3 z nową okładką. Dźwięk i opisy zostają bez zmian."""
+    result = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-i", str(mp3),
+         "-f", "mjpeg", "-i", str(cover), "-map", "0:a", "-map", "1:v", "-c", "copy",
+         "-map_metadata", "0", "-id3v2_version", "3", "-metadata:s:v", "title=Album cover",
+         "-metadata:s:v", "comment=Cover (front)", "-f", "mp3", str(target)],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    if result.returncode or not target.is_file():
+        raise UserError("Nie udało się wstawić tej okładki. Spróbuj z innym zdjęciem.")
+
+
+def run_cover(job_id, image):
+    """Podmienia okładkę w gotowym pliku. Przy błędzie zostaje stary plik."""
+    job = jobs[job_id]
+    ready = WORK / job_id / f"audio.{job['kind']}"
+    temp = WORK / job_id / "cover"
+    try:
+        temp.mkdir()
+        cover, old, new = temp / "cover.jpg", temp / "old.mp3", temp / "new.mp3"
+        result = temp / "result"
+        cover.write_bytes(image)
+        if job["kind"] == "mp3":
+            set_cover(ready, cover, result)
+        else:
+            with zipfile.ZipFile(ready) as source, \
+                    zipfile.ZipFile(result, "w", zipfile.ZIP_STORED) as archive:
+                names = source.namelist()
+                for number, name in enumerate(names, 1):
+                    with source.open(name) as src, old.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    set_cover(old, cover, new)
+                    archive.write(new, name)
+                    job["progress"] = int(100 * number / len(names))
+        result.replace(ready)
+        job["size"] = ready.stat().st_size
+    except UserError as e:
+        job["cover_error"] = str(e)
+    except Exception as e:
+        job["cover_error"] = f"Nie udało się zmienić okładki. Szczegóły: {e}"[:300]
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+        job.update(status="done", finished=time.time())
+
+
+def start_cover(job_id, image):
+    if not image.startswith(b"\xff\xd8\xff"):
+        raise UserError("Okładka musi być zdjęciem JPG.")
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job or job["status"] != "done":
+            raise UserError("Plik nie jest gotowy. Pobierz utwór jeszcze raz.")
+        job.pop("finished", None)
+        job.update(status="cover", progress=0, cover_error="")
+    threading.Thread(target=run_cover, args=(job_id, image), daemon=True).start()
+
+
 def start_job(url):
     now = time.time()
     with jobs_lock:
@@ -319,9 +378,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "Niedozwolone żądanie."})
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 10_000:
+            cover = re.fullmatch(r"/api/cover/([0-9a-f]{32})", self.path)
+            if not 0 < size <= (MAX_COVER if cover else 10_000):
                 raise ValueError
+            if cover:
+                start_cover(cover[1], self.rfile.read(size))
+                return self.reply(200, {})
             raw = json.loads(self.rfile.read(size))["url"]
+        except UserError as e:
+            return self.reply(400, {"error": str(e)})
         except (ValueError, KeyError, TypeError):
             return self.reply(400, {"error": "Niepoprawne żądanie."})
         stop = re.fullmatch(r"/api/stop/([0-9a-f]{32})", self.path)

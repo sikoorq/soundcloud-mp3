@@ -2,6 +2,8 @@
 
 Prosta strona do użytku własnego: wklejasz link do utworu albo playlisty i zapisujesz MP3 z okładką, tytułem i autorem. Playlista zapisuje się jako jeden plik ZIP. Bez reklam. Działa na Twoim komputerze albo w prywatnym GitHub Codespaces.
 
+Po pobraniu możesz wybrać **Zmień okładkę** i wstawić własne zdjęcie. Strona przytnie je do kwadratu. Przy playliście trafi ono do wszystkich utworów.
+
 ## Uruchomienie
 
 Potrzebny jest [Python](https://www.python.org/downloads/) 3.10 lub nowszy.

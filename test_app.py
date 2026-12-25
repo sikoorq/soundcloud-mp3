@@ -63,9 +63,9 @@ class Server(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def call(self, method, path, body=None, headers=None):
+    def call(self, method, path, body=None, headers=None, raw=None):
         c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
-        c.request(method, path, json.dumps(body) if body is not None else None, headers or {})
+        c.request(method, path, json.dumps(body) if body is not None else raw, headers or {})
         r = c.getresponse()
         data = r.read()
         c.close()
@@ -166,6 +166,47 @@ class Server(unittest.TestCase):
             probe = subprocess.run([ffmpeg, "-i", str(Path(d, "out.mp3"))], capture_output=True).stderr.decode()
             for text in ("Audio: mp3", "attached pic", "Żółć / test", "Autor", "00:00:03"):
                 self.assertIn(text, probe)
+            self.check_covers(Path(d), ffmpeg, job_id, mp3)
+
+    def change_cover(self, job_id, image):
+        r, data = self.call("POST", "/api/cover/" + job_id, raw=image)
+        self.assertEqual(r.status, 200, data)
+        for _ in range(100):
+            if app.jobs[job_id]["status"] == "done":
+                return app.jobs[job_id]["cover_error"]
+            time.sleep(0.1)
+        self.fail("Zmiana okładki trwa za długo")
+
+    def check_covers(self, d, ffmpeg, job_id, mp3):
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=blue:s=320x320",
+                        "-frames:v", "1", str(d / "new.jpg")], check=True)
+        image = (d / "new.jpg").read_bytes()
+
+        def probe(data):
+            (d / "probe.mp3").write_bytes(data)
+            return subprocess.run([ffmpeg, "-i", str(d / "probe.mp3")], capture_output=True).stderr.decode()
+
+        self.assertEqual(self.call("POST", "/api/cover/" + job_id, raw=b"GIF89a")[0].status, 400)
+        self.assertTrue(self.change_cover(job_id, b"\xff\xd8\xffzepsute"))
+        self.assertEqual(self.call("GET", "/api/file/" + job_id)[1], mp3)
+        self.assertFalse(self.change_cover(job_id, image))
+        text = probe(self.call("GET", "/api/file/" + job_id)[1])
+        for part in ("320x320", "attached pic", "Żółć / test", "Autor", "00:00:03"):
+            self.assertIn(part, text)
+        self.assertEqual(text.count("Video:"), 1)
+
+        zip_id = "b" * 32
+        (app.WORK / zip_id).mkdir()
+        self.addCleanup(app.shutil.rmtree, app.WORK / zip_id, True)
+        with zipfile.ZipFile(app.WORK / zip_id / "audio.zip", "w") as z:
+            for name in ("01 - Żółć.mp3", "02 - B.mp3"):
+                z.writestr(name, mp3)
+        app.jobs[zip_id] = {"status": "done", "kind": "zip", "name": "x.zip"}
+        self.assertFalse(self.change_cover(zip_id, image))
+        with zipfile.ZipFile(io.BytesIO(self.call("GET", "/api/file/" + zip_id)[1])) as z:
+            self.assertEqual(z.namelist(), ["01 - Żółć.mp3", "02 - B.mp3"])
+            for name in z.namelist():
+                self.assertIn("320x320", probe(z.read(name)))
 
 
 if __name__ == "__main__":
