@@ -4,6 +4,8 @@ Prosta strona do użytku własnego: wklejasz link do utworu albo playlisty i zap
 
 Po pobraniu możesz wybrać **Zmień okładkę** i wstawić własne zdjęcie. Strona przytnie je do kwadratu. Przy playliście trafi ono do wszystkich utworów.
 
+**Zmień nazwę** ustawia tytuł i autora jednocześnie w nazwie pliku i w tagach, które pokazują odtwarzacze (np. Spotify).
+
 ## Uruchomienie
 
 Potrzebny jest [Python](https://www.python.org/downloads/) 3.10 lub nowszy.

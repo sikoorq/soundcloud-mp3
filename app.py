@@ -165,8 +165,12 @@ def safe_name(name):
     return name[:150] or "utwor"
 
 
+def track_name(track):
+    return safe_name(" - ".join(filter(None, [track["artist"], track["title"]])))
+
+
 def fetch_track(url, folder, job, extra=None):
-    """Pobiera utwór do folder/audio.mp3 i zwraca jego nazwę."""
+    """Pobiera utwór do folder/audio.mp3 i zwraca jego tytuł i autora."""
     def on_progress(d):
         if job.get("stop"):
             raise Stopped
@@ -195,7 +199,11 @@ def fetch_track(url, folder, job, extra=None):
         ydl.process_ie_result(info, download=True)
     if not (folder / "audio.mp3").is_file():
         raise UserError("Konwersja nie utworzyła pliku MP3.")
-    return safe_name(" - ".join(filter(None, [info.get("uploader"), info.get("title")])))
+    # Te same pola, które yt-dlp zapisuje w tagach pliku.
+    return {
+        "title": info.get("track") or info.get("title") or "Bez tytułu",
+        "artist": info.get("artist") or ", ".join(info.get("artists") or []) or info.get("uploader") or "",
+    }
 
 
 def fetch_playlist(url, folder, job):
@@ -203,7 +211,7 @@ def fetch_playlist(url, folder, job):
     info = read_playlist(url)
     entries = info["entries"]
     width = max(2, len(str(len(entries))))
-    job["total"] = len(entries)
+    job.update(total=len(entries), tracks=[])
     folder.mkdir()
     partial, saved, last_error = folder / "partial.zip", 0, ""
     # MP3 są już skompresowane, więc ZIP tylko je łączy.
@@ -214,10 +222,12 @@ def fetch_playlist(url, folder, job):
             job.update(status="downloading", progress=0, current=number)
             track = folder / str(number)
             try:
-                name = fetch_track(entry["url"], track, job,
-                                   {"album": info.get("title"), "track_number": number})
+                names = fetch_track(entry["url"], track, job,
+                                    {"album": info.get("title"), "track_number": number})
+                name = track_name(names)
                 archive.write(track / "audio.mp3", f"{number:0{width}} - {name}.mp3")
                 saved += 1
+                job["tracks"].append(names)
                 print(f"[{number}/{len(entries)}] {name}", flush=True)
             except Stopped:
                 break
@@ -241,7 +251,8 @@ def run_job(job_id, url):
         if is_playlist(url):
             name, kind = fetch_playlist(url, folder, job), "zip"
         else:
-            name, kind = fetch_track(url, folder, job), "mp3"
+            job["tracks"] = [fetch_track(url, folder, job)]
+            name, kind = track_name(job["tracks"][0]), "mp3"
         size = (folder / f"audio.{kind}").stat().st_size
         job.update(status="done", name=f"{name}.{kind}", kind=kind, size=size)
     except UserError as e:
@@ -251,61 +262,103 @@ def run_job(job_id, url):
     job["finished"] = time.time()
 
 
-def set_cover(mp3, cover, target):
-    """Zapisuje kopię MP3 z nową okładką. Dźwięk i opisy zostają bez zmian."""
+def ffmpeg_copy(arguments, target, error):
+    """Przepisuje MP3 bez ponownej kompresji dźwięku."""
     result = subprocess.run(
-        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-i", str(mp3),
-         "-f", "mjpeg", "-i", str(cover), "-map", "0:a", "-map", "1:v", "-c", "copy",
-         "-map_metadata", "0", "-id3v2_version", "3", "-metadata:s:v", "title=Album cover",
-         "-metadata:s:v", "comment=Cover (front)", "-f", "mp3", str(target)],
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", *arguments, "-c", "copy",
+         "-map_metadata", "0", "-id3v2_version", "3", "-f", "mp3", str(target)],
         stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
     if result.returncode or not target.is_file():
-        raise UserError("Nie udało się wstawić tej okładki. Spróbuj z innym zdjęciem.")
+        raise UserError(error)
 
 
-def run_cover(job_id, image):
-    """Podmienia okładkę w gotowym pliku. Przy błędzie zostaje stary plik."""
+def set_cover(mp3, cover, target):
+    ffmpeg_copy(["-i", str(mp3), "-f", "mjpeg", "-i", str(cover), "-map", "0:a", "-map", "1:v",
+                 "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"],
+                target, "Nie udało się wstawić tej okładki. Spróbuj z innym zdjęciem.")
+
+
+def set_names(mp3, track, target):
+    ffmpeg_copy(["-i", str(mp3), "-map", "0", "-metadata", "title=" + track["title"],
+                 "-metadata", "artist=" + track["artist"]],
+                target, "Nie udało się zapisać nowej nazwy.")
+
+
+def run_edit(job_id, image=None, tracks=None):
+    """Zmienia okładkę albo nazwy w gotowym pliku. Przy błędzie zostaje stary plik."""
     job = jobs[job_id]
     ready = WORK / job_id / f"audio.{job['kind']}"
-    temp = WORK / job_id / "cover"
+    temp = WORK / job_id / "edit"
+    cover, old, new, result = (temp / n for n in ("cover.jpg", "old.mp3", "new.mp3", "result"))
+
+    def edit(source, number, target):
+        if image:
+            set_cover(source, cover, target)
+        elif tracks[number] != job["tracks"][number]:
+            set_names(source, tracks[number], target)
+        else:
+            shutil.copyfile(source, target)
+
     try:
         temp.mkdir()
-        cover, old, new = temp / "cover.jpg", temp / "old.mp3", temp / "new.mp3"
-        result = temp / "result"
-        cover.write_bytes(image)
+        if image:
+            cover.write_bytes(image)
         if job["kind"] == "mp3":
-            set_cover(ready, cover, result)
+            edit(ready, 0, result)
         else:
             with zipfile.ZipFile(ready) as source, \
                     zipfile.ZipFile(result, "w", zipfile.ZIP_STORED) as archive:
                 names = source.namelist()
-                for number, name in enumerate(names, 1):
+                for number, name in enumerate(names):
                     with source.open(name) as src, old.open("wb") as dst:
                         shutil.copyfileobj(src, dst)
-                    set_cover(old, cover, new)
+                    edit(old, number, new)
+                    if tracks:
+                        name = f"{name.split(' - ')[0]} - {track_name(tracks[number])}.mp3"
                     archive.write(new, name)
-                    job["progress"] = int(100 * number / len(names))
+                    job["progress"] = int(100 * (number + 1) / len(names))
         result.replace(ready)
         job["size"] = ready.stat().st_size
+        if tracks:
+            job["tracks"] = tracks
+            if job["kind"] == "mp3":
+                job["name"] = track_name(tracks[0]) + ".mp3"
     except UserError as e:
-        job["cover_error"] = str(e)
+        job["edit_error"] = str(e)
     except Exception as e:
-        job["cover_error"] = f"Nie udało się zmienić okładki. Szczegóły: {e}"[:300]
+        job["edit_error"] = f"Nie udało się zmienić pliku. Szczegóły: {e}"[:300]
     finally:
         shutil.rmtree(temp, ignore_errors=True)
         job.update(status="done", finished=time.time())
 
 
-def start_cover(job_id, image):
-    if not image.startswith(b"\xff\xd8\xff"):
+def start_edit(job_id, image=None, tracks=None):
+    if image is not None and not image.startswith(b"\xff\xd8\xff"):
         raise UserError("Okładka musi być zdjęciem JPG.")
     with jobs_lock:
         job = jobs.get(job_id)
         if not job or job["status"] != "done":
             raise UserError("Plik nie jest gotowy. Pobierz utwór jeszcze raz.")
+        if tracks is not None:
+            tracks = clean_tracks(tracks, len(job["tracks"]))
         job.pop("finished", None)
-        job.update(status="cover", progress=0, cover_error="")
-    threading.Thread(target=run_cover, args=(job_id, image), daemon=True).start()
+        job.update(status="edit", progress=0, edit_error="",
+                   step="Zmiana okładki" if image else "Zmiana nazwy")
+    threading.Thread(target=run_edit, args=(job_id, image, tracks), daemon=True).start()
+
+
+def clean_tracks(tracks, count):
+    """Sprawdza nazwy wpisane na stronie."""
+    if not isinstance(tracks, list) or len(tracks) != count:
+        raise UserError("Lista utworów się nie zgadza. Odśwież stronę.")
+    result = []
+    for track in tracks:
+        title, artist = (re.sub(r"[\x00-\x1f\x7f]+", " ", str(track[k])).strip()[:200]
+                         for k in ("title", "artist"))
+        if not title:
+            raise UserError("Tytuł nie może być pusty.")
+        result.append({"title": title, "artist": artist})
+    return result
 
 
 def start_job(url):
@@ -379,12 +432,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             size = int(self.headers.get("Content-Length", 0))
             cover = re.fullmatch(r"/api/cover/([0-9a-f]{32})", self.path)
-            if not 0 < size <= (MAX_COVER if cover else 10_000):
+            rename = re.fullmatch(r"/api/rename/([0-9a-f]{32})", self.path)
+            if not 0 < size <= (MAX_COVER if cover or rename else 10_000):
                 raise ValueError
             if cover:
-                start_cover(cover[1], self.rfile.read(size))
+                start_edit(cover[1], image=self.rfile.read(size))
                 return self.reply(200, {})
-            raw = json.loads(self.rfile.read(size))["url"]
+            data = json.loads(self.rfile.read(size))
+            if rename:
+                start_edit(rename[1], tracks=data["tracks"])
+                return self.reply(200, {})
+            raw = data["url"]
         except UserError as e:
             return self.reply(400, {"error": str(e)})
         except (ValueError, KeyError, TypeError):

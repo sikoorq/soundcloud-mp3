@@ -108,7 +108,7 @@ class Server(unittest.TestCase):
             if url.endswith("2"):
                 raise app.UserError("Zapowiedź")
             (folder / "audio.mp3").write_bytes(b"mp3")
-            return "Ten sam tytuł"
+            return {"title": "Ten sam tytuł", "artist": ""}
         job_id, job = self.playlist_job(fetch)
         self.assertEqual((job["status"], job["saved"], len(job["skipped"])), ("done", 2, 1), job)
         r, data = self.call("GET", "/api/file/" + job_id)
@@ -121,7 +121,7 @@ class Server(unittest.TestCase):
             folder.mkdir()
             (folder / "audio.mp3").write_bytes(b"mp3")
             self.assertEqual(self.call("POST", "/api/stop/" + "a" * 32, {"url": ""})[0].status, 200)
-            return "Utwór"
+            return {"title": "Utwór", "artist": ""}
         _, job = self.playlist_job(fetch)
         self.assertEqual((job["status"], job["saved"]), ("done", 1), job)
 
@@ -169,13 +169,16 @@ class Server(unittest.TestCase):
             self.check_covers(Path(d), ffmpeg, job_id, mp3)
 
     def change_cover(self, job_id, image):
-        r, data = self.call("POST", "/api/cover/" + job_id, raw=image)
+        return self.edit("cover", job_id, raw=image)
+
+    def edit(self, action, job_id, **kwargs):
+        r, data = self.call("POST", f"/api/{action}/{job_id}", **kwargs)
         self.assertEqual(r.status, 200, data)
         for _ in range(100):
             if app.jobs[job_id]["status"] == "done":
-                return app.jobs[job_id]["cover_error"]
+                return app.jobs[job_id]["edit_error"]
             time.sleep(0.1)
-        self.fail("Zmiana okładki trwa za długo")
+        self.fail("Zmiana trwa za długo")
 
     def check_covers(self, d, ffmpeg, job_id, mp3):
         subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=blue:s=320x320",
@@ -201,12 +204,33 @@ class Server(unittest.TestCase):
         with zipfile.ZipFile(app.WORK / zip_id / "audio.zip", "w") as z:
             for name in ("01 - Żółć.mp3", "02 - B.mp3"):
                 z.writestr(name, mp3)
-        app.jobs[zip_id] = {"status": "done", "kind": "zip", "name": "x.zip"}
+        app.jobs[zip_id] = {"status": "done", "kind": "zip", "name": "x.zip",
+                            "tracks": [{"title": "Żółć / test", "artist": "Autor"} for _ in "12"]}
         self.assertFalse(self.change_cover(zip_id, image))
         with zipfile.ZipFile(io.BytesIO(self.call("GET", "/api/file/" + zip_id)[1])) as z:
             self.assertEqual(z.namelist(), ["01 - Żółć.mp3", "02 - B.mp3"])
             for name in z.namelist():
                 self.assertIn("320x320", probe(z.read(name)))
+        self.check_names(probe, job_id, zip_id)
+
+    def check_names(self, probe, job_id, zip_id):
+        new = {"title": "Nowy = tytuł: ąę", "artist": "Ktoś / Inny"}
+        for bad in ([], [new, new], [{"title": " ", "artist": ""}], [{}], "x"):
+            self.assertEqual(self.call("POST", "/api/rename/" + job_id, {"tracks": bad})[0].status, 400)
+        self.assertFalse(self.edit("rename", job_id, body={"tracks": [new]}))
+        self.assertEqual(app.jobs[job_id]["name"], "Ktoś _ Inny - Nowy = tytuł_ ąę.mp3")
+        text = probe(self.call("GET", "/api/file/" + job_id)[1])
+        for part in (new["title"], new["artist"], "attached pic", "320x320", "Audio: mp3"):
+            self.assertIn(part, text)
+        self.assertNotIn("Żółć", text)
+
+        same = app.jobs[zip_id]["tracks"][0]
+        self.assertFalse(self.edit("rename", zip_id, body={"tracks": [same, new]}))
+        with zipfile.ZipFile(io.BytesIO(self.call("GET", "/api/file/" + zip_id)[1])) as z:
+            self.assertEqual(z.namelist(), ["01 - Autor - Żółć _ test.mp3",
+                                            "02 - Ktoś _ Inny - Nowy = tytuł_ ąę.mp3"])
+            self.assertIn("Żółć / test", probe(z.read(z.namelist()[0])))
+            self.assertIn(new["title"], probe(z.read(z.namelist()[1])))
 
 
 if __name__ == "__main__":

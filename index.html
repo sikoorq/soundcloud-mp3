@@ -26,10 +26,12 @@ h2{font-size:1.15rem;line-height:1.3;margin:0;overflow-wrap:anywhere}
 #meta,#status{color:var(--soft);margin:4px 0 12px}
 progress{width:100%;height:8px;accent-color:var(--go);display:block}
 #status{margin:8px 0 0}.save{display:inline-block}
-#stop,#change{color:var(--ink);background:none;border:1px solid var(--soft)}
-#stop{margin-top:12px;padding:8px 14px}#save{margin:0 6px 8px 0}#coverNote{margin:4px 0 0;overflow-wrap:anywhere}
+#stop,#change,#rename,#cancel{color:var(--ink);background:none;border:1px solid var(--soft)}
+#stop{margin-top:12px;padding:8px 14px}#save,#change,#rename{margin:0 6px 8px 0}#track{flex-wrap:wrap}
+#names{flex-basis:100%;border-top:1px solid var(--line);padding-top:16px}#names fieldset{display:grid;grid-template-columns:1fr 1fr;gap:10px;border:0;margin:0 0 16px;padding:0;min-width:0}
+#names legend{padding:0;margin-bottom:6px;color:var(--soft)}#names label{font-size:.9rem;margin:0;min-width:0}#names input{display:block;width:100%;margin-top:4px;font-size:1rem;font-weight:400}#coverNote{margin:4px 0 0;overflow-wrap:anywhere}
 #skipped{margin-top:12px;overflow-wrap:anywhere}#skipped ul{margin:8px 0 0;padding-left:20px}
-@media(max-width:480px){.row{flex-direction:column}#cover{width:72px;height:72px}}
+@media(max-width:480px){#names fieldset{grid-template-columns:1fr}.row{flex-direction:column}#cover{width:72px;height:72px}}
 </style>
 </head>
 <body>
@@ -46,22 +48,24 @@ progress{width:100%;height:8px;accent-color:var(--go);display:block}
 <progress id="bar" max="100" aria-label="Postęp"></progress>
 <a id="save" class="save" hidden>Zapisz MP3</a>
 <button id="change" type="button" hidden>Zmień okładkę</button>
+<button id="rename" type="button" hidden>Zmień nazwę</button>
 <input id="photo" type="file" accept="image/*" aria-label="Zdjęcie na okładkę" hidden>
 <p id="coverNote" role="status" hidden></p>
 <p id="status" role="status"></p>
 <button id="stop" type="button" title="Zapisze utwory pobrane do tej pory" hidden>Zatrzymaj</button>
 <details id="skipped" hidden><summary id="skippedTitle"></summary><ul id="skippedList"></ul></details></div>
+<form id="names" hidden><div id="rows"></div><button>Zapisz nazwy</button> <button id="cancel" type="button">Anuluj</button></form>
 </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const wait = ms => new Promise(r => setTimeout(r, ms));
-async function api(path, url) {
+async function api(path, url, payload = {url}) {
   let res;
   try {
     res = await fetch(path, url === undefined ? {} : {method: "POST",
       headers: {"Content-Type": url instanceof Blob ? "image/jpeg" : "application/json"},
-      body: url instanceof Blob ? url : JSON.stringify({url})});
+      body: url instanceof Blob ? url : JSON.stringify(payload)});
   } catch { throw Error("Program nie odpowiada. Sprawdź, czy jego okno jest nadal otwarte."); }
   const data = await res.json();
   if (!res.ok) throw Error(data.error);
@@ -79,14 +83,17 @@ function tracks(n) {
 }
 function busy(on) { $("go").disabled = on; $("go").textContent = on ? "Pracuję…" : "Pobierz"; }
 function fail(err) { $("track").hidden = true; $("error").textContent = err.message; $("error").hidden = false; }
-function show(t) {
+function heading(t) {
   $("title").textContent = t.title;
   const s = t.duration, h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
   const time = s ? (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s % 60).padStart(2, "0") : "";
   $("meta").textContent = [t.artist, t.count ? tracks(t.count) : "", time].filter(Boolean).join(", ");
+}
+function show(t) {
+  heading(t);
   $("cover").hidden = !t.cover;
   if (t.cover) $("cover").src = t.cover;
-  $("error").hidden = $("save").hidden = $("skipped").hidden = $("change").hidden = $("coverNote").hidden = true;
+  $("error").hidden = $("save").hidden = $("skipped").hidden = $("names").hidden = $("change").hidden = $("rename").hidden = $("coverNote").hidden = true;
   $("stop").hidden = !t.count; $("stop").disabled = false; $("stop").textContent = "Zatrzymaj";
   $("bar").hidden = false; $("bar").value = 0;
   $("status").textContent = "Pobieranie"; $("track").hidden = false;
@@ -104,7 +111,7 @@ async function follow(id) {
     if (j.status === "error") throw Error(j.error);
     if (j.status === "done") {
       $("bar").hidden = $("stop").hidden = true;
-      $("save").href = "/api/file/" + id; $("save").hidden = $("change").hidden = false;
+      $("save").href = "/api/file/" + id; $("save").hidden = $("change").hidden = $("rename").hidden = false;
       $("save").textContent = j.kind === "zip" ? "Zapisz ZIP" : "Zapisz MP3";
       const size = (j.size / 1e6).toFixed(1).replace(".", ",") + " MB";
       $("status").textContent = "Gotowe, " + (j.kind === "zip" ? j.saved + " z " + tracks(j.total).replace("utwory", "utworów").replace("1 utwór", "1") + ", " : "") + size;
@@ -116,11 +123,11 @@ async function follow(id) {
       }
       return;
     }
-    if (j.status === "cover") {
-      $("stop").hidden = $("save").hidden = $("change").hidden = true;
+    if (j.status === "edit") {
+      $("stop").hidden = $("save").hidden = $("change").hidden = $("rename").hidden = true;
       $("bar").hidden = false;
       if (j.kind === "zip") $("bar").value = j.progress; else $("bar").removeAttribute("value");
-      $("status").textContent = "Zmiana okładki";
+      $("status").textContent = j.step;
       await wait(300); continue;
     }
     const step = j.status === "converting" ? "zamiana na MP3" : "pobieranie, " + j.progress + "%";
@@ -152,7 +159,7 @@ $("change").onclick = () => { $("photo").value = ""; $("photo").click(); };
 $("photo").onchange = async () => {
   const file = $("photo").files[0], id = current;
   if (!file) return;
-  busy(true); note(""); $("change").disabled = true;
+  busy(true); note(""); $("names").hidden = true;
   try {
     const img = await loadPhoto(file);
     const jpg = await new Promise(r => square(img, 1000).toBlob(r, "image/jpeg", .9));
@@ -160,14 +167,49 @@ $("photo").onchange = async () => {
     await api("/api/cover/" + id, jpg);
     await follow(id);
     const j = await api("/api/job/" + id);
-    if (j.cover_error) throw Error(j.cover_error);
+    if (j.edit_error) throw Error(j.edit_error);
     const thumb = square(img, 300).toDataURL("image/jpeg", .85);
     $("cover").src = thumb; $("cover").hidden = false;
     const old = store.get();
     if (old && old.id === id) { old.info.cover = thumb; store.set(old); }
     note("Okładka zmieniona. Zapisz plik, żeby mieć nową wersję.");
   } catch (err) { note(err.message); }
-  finally { busy(false); $("change").disabled = false; }
+  finally { busy(false); }
+};
+function field(label, value, required) {
+  const l = document.createElement("label"), i = document.createElement("input");
+  i.value = value; i.maxLength = 200; i.required = required; i.autocomplete = "off";
+  l.append(label, i); return l;
+}
+$("rename").onclick = async () => {
+  if (!$("names").hidden) { $("names").hidden = true; return; }
+  try {
+    const list = (await api("/api/job/" + current)).tracks;
+    $("rows").replaceChildren(...list.map((t, n) => {
+      const f = document.createElement("fieldset");
+      if (list.length > 1) { const g = document.createElement("legend"); g.textContent = "Utwór " + (n + 1); f.append(g); }
+      f.append(field("Tytuł", t.title, true), field("Autor", t.artist, false)); return f;
+    }));
+    note(""); $("names").hidden = false; $("rows").querySelector("input").focus();
+  } catch (err) { note(err.message); }
+};
+$("cancel").onclick = () => { $("names").hidden = true; };
+$("names").onsubmit = async e => {
+  e.preventDefault();
+  const id = current, list = [...$("rows").children].map(f => {
+    const [title, artist] = [...f.querySelectorAll("input")].map(i => i.value); return {title, artist}; });
+  busy(true); note("");
+  try {
+    await api("/api/rename/" + id, "", {tracks: list});
+    $("names").hidden = true;
+    await follow(id);
+    const j = await api("/api/job/" + id);
+    if (j.edit_error) throw Error(j.edit_error);
+    const old = store.get();
+    if (old && old.id === id && j.kind === "mp3") { Object.assign(old.info, j.tracks[0]); store.set(old); heading(old.info); }
+    note("Nazwa zmieniona. Zapisz plik, żeby mieć nową wersję.");
+  } catch (err) { note(err.message); }
+  finally { busy(false); }
 };
 $("stop").onclick = async () => {
   $("stop").disabled = true; $("stop").textContent = "Zatrzymuję…";
